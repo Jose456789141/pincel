@@ -1,0 +1,9 @@
+{
+  "geode": "6.2.1",
+  "gd": { "android": "2.2091" },
+  "id": "ralsei.pincel",
+  "name": "Pincel",
+  "version": "v1.0.0",
+  "developer": "ralsei",
+  "description": "Dibuja con el dedo en el editor"
+}
