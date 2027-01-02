@@ -243,7 +243,7 @@ class $modify(MiEditor, EditorUI) {
    int def[7] = {DIBUJAR, BORRAR, BALDE, DIFUMINAR, DESHACER, REHACER, APAGAR};
    for (int i = 0; i < 7; i++) crear(-1, Mod::get()->getSavedValue<int>(fmt::format("q{}", i), def[i]));
    auto win = CCDirector::get()->getWinSize();
-   f->flotante = {Mod::get()->getSavedValue<float>("bx", 45.f), Mod::get()->getSavedValue<float>("by", win.height - 45)};
+   f->flotante = CCPoint{Mod::get()->getSavedValue<float>("bx", 45.f), Mod::get()->getSavedValue<float>("by", win.height - 45)};
    f->pestana = 0;
   }
   for (int a : {PAG_ANT, PAG_SIG}) crear(-4, a);
@@ -611,7 +611,7 @@ class $modify(MiEditor, EditorUI) {
   float lado = 92.f, ancho = (W - lado - 18) / 2;
   float arriba = b2.y - 26 - (conPrevia ? 86.f : 0.f);
   int filas = std::max(1, static_cast<int>((arriba - a.y - 28) / 36.f));
-  f->centroPrevia = {a.x + lado + (W - lado) / 2, b2.y - 66};
+  f->centroPrevia = CCPoint{a.x + lado + (W - lado) / 2, b2.y - 66};
 
   std::vector<size_t> tarjetas;
   std::unordered_set<int> vistos;
@@ -637,23 +637,23 @@ class $modify(MiEditor, EditorUI) {
      cajita(b.caja, {1, 1}, {59, 23}, ccc4FFromccc3B(acentoTema()), {1.f, 1.f, 1.f, 1.f});
     b.item->setScale(e);
     b.item->m_baseScale = e;
-    pos = {win.width / 2 + (q++ - 3) * 62.f * e, win.height - 15};
+    pos = CCPoint{win.width / 2 + (q++ - 3) * 62.f * e, win.height - 15};
    } else if (b.pestana == -3) {
     int n = b.accion - CASILLA1;
     ver = !f->abierto && activo();
     vestir(b, {50.f, 24.f}, false);
     if (b.icono) b.icono->setVisible(false);
-    pos = {f->horizontal ? win.width - 172.f : 172.f, win.height / 2 + (1.5f - n) * 30.f - 10.f};
+    pos = CCPoint{f->horizontal ? win.width - 172.f : 172.f, win.height / 2 + (1.5f - n) * 30.f - 10.f};
    } else if (b.pestana == -2) {
     int n = t++;
     vestir(b, {lado - 12, 30.f}, false);
     b.label->setString(NOMBRES[n]);
-    pos = {a.x + lado / 2, b2.y - 40 - n * 34.f};
+    pos = CCPoint{a.x + lado / 2, b2.y - 40 - n * 34.f};
    } else if (b.pestana == -4) {
     ver = f->abierto && f->paginas > 1;
     vestir(b, {50.f, 20.f}, false);
     if (b.icono) b.icono->setVisible(false);
-    pos = {b2.x - (b.accion == PAG_ANT ? 88.f : 32.f), a.y + 14};
+    pos = CCPoint{b2.x - (b.accion == PAG_ANT ? 88.f : 32.f), a.y + 14};
    } else if (b.pestana == -5) {
     ver = !f->abierto && !activo() && m_linkBtn && m_linkBtn->isVisible() && m_linkBtn->getParent();
     vestir(b, {44.f, 20.f}, false);
@@ -665,7 +665,7 @@ class $modify(MiEditor, EditorUI) {
     ver = f->abierto && n >= 0 && n < porPagina;
     if (ver) {
      vestir(b, {ancho, 33.f}, true);
-     pos = {a.x + lado + ancho / 2 + (n % 2) * (ancho + 6), arriba - 18 - (n / 2) * 36.f};
+     pos = CCPoint{a.x + lado + ancho / 2 + (n % 2) * (ancho + 6), arriba - 18 - (n / 2) * 36.f};
     }
    }
    b.item->setVisible(ver);
@@ -827,7 +827,7 @@ class $modify(MiEditor, EditorUI) {
    auto win = CCDirector::get()->getWinSize();
    if (ccpDistance(p, f->inicioToque) > 8.f) f->movido = true;
    if (!f->movido) return;
-   f->flotante = {std::clamp(p.x, 20.f, win.width - 20), std::clamp(p.y, 20.f, win.height - 20)};
+   f->flotante = CCPoint{std::clamp(p.x, 20.f, win.width - 20), std::clamp(p.y, 20.f, win.height - 20)};
    dibujarBarras();
   } else if (f->toqueUI == 6) {
    auto win = CCDirector::get()->getWinSize();
