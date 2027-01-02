@@ -1202,7 +1202,6 @@ class $modify(MiEditor, EditorUI) {
   aplicarVista();
  }
 
-#include "parte2.hpp"
  // ================= Capas, opacidad y animacion =================
  std::string clave(std::string const& que) {
   std::string nombre = m_editorLayer->m_level->m_levelName;
@@ -1466,7 +1465,6 @@ class $modify(MiEditor, EditorUI) {
   manager->colorActionChanged(c);
   m_editorLayer->m_updateColorSprites = true;
  }
-
  // ================= Crear y borrar =================
  float azar() {
   return std::uniform_real_distribution<float>(-1.f, 1.f)(m_fields->azar);
