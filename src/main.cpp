@@ -1,11 +1,14 @@
 #include <Geode/Geode.hpp>
 #include <Geode/modify/EditorUI.hpp>
 #include <Geode/modify/LevelEditorLayer.hpp>
+#include <Geode/modify/PlayLayer.hpp>
+#include <Geode/ui/NineSlice.hpp>
 #include <Geode/ui/ColorPickPopup.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <map>
 #include <random>
 #include <sstream>
@@ -35,7 +38,85 @@ enum Accion {
  MOLD_EMPUJAR, MOLD_INFLAR, MOLD_PINCHAR, MOLD_REMOLINO, PARALAX,
  PAG_ANT, PAG_SIG, EDIT_BARRA, LINK_MENU, T_MOVE, T_ALPHA, T_PULSE, T_ROTATE, T_TOGGLE, T_SCALE, T_SHAKE,
  CRISTAL, CARA_PINTAR, CARA_MOVER, BORDES, AUTO,
- PESTANA = 200, FAMILIA = 250, PARAM = 300
+ INMORTAL, AUTOPASAR, LINK_SEL, GEMA, PASTEL, BARRA_MENOS, BARRA_MAS, TOQUE,
+ J_COPIAR, J_PEGAR, J_DUPLICAR, J_BORRARSEL, J_DESEL, J_PLAY, J_ZOOMMAS, J_ZOOMMENOS,
+ PESTANA = 200, FAMILIA = 250, PARAM = 300, TRIG = 400
+};
+
+// Triggers listos: nombre, objeto, propiedades extra y si necesitan un grupo
+struct DatoTrigger { const char* nombre; int id; const char* extra; bool grupo; };
+static const DatoTrigger TRIGGERS[] = {
+ {"Move", 901, "10,1,28,30,29,0", true}, {"Alpha", 1007, "10,1,35,0.5", true}, {"Pulse", 1006, "52,1,45,0.3,46,0.3,47,0.3", true},
+ {"Rotate", 1346, "10,2,68,360", true}, {"Scale", 2067, "10,1,150,1.5,151,1.5", true}, {"Follow", 1347, "10,2,72,1,73,1", true},
+ {"Toggle", 1049, "56,0", true}, {"Spawn", 1268, "63,0", true}, {"Stop", 1616, "", true},
+ {"Animar", 1585, "76,1", true}, {"Touch", 1595, "", true}, {"Contar", 1611, "77,1,80,1", true},
+ {"Contar ya", 1811, "77,1,80,1", true}, {"Al morir", 1812, "56,1", true}, {"Colision", 1815, "56,1", true},
+ {"Random", 1912, "10,50", true}, {"Sigue Y", 1814, "90,1,105,1", true}, {"Shake", 1520, "10,0.5,75,3", false},
+ {"Zoom", 1913, "10,1,371,1.3", false}, {"Cam fija", 1914, "10,1", true}, {"Cam offset", 1916, "10,1,28,30,29,0", false},
+ {"Girar cam", 2015, "10,1,68,15", false}, {"Velocidad", 1935, "120,0.5", false}, {"Gravedad", 2066, "148,0.5", false},
+ {"Reversa", 1917, "", false}, {"Ocultar cubo", 1612, "", false}, {"Mostrar cubo", 1613, "", false},
+ {"Sin efecto BG", 1819, "", false}, {"Con efecto BG", 1818, "", false}, {"Fin nivel", 3600, "", false}
+};
+static const int TOTAL_TRIGGERS = sizeof(TRIGGERS) / sizeof(TRIGGERS[0]);
+
+// Un objeto guardado, separado en pares clave/valor
+using Campos = std::vector<std::pair<std::string, std::string>>;
+static Campos leerCampos(std::string const& s) {
+ std::stringstream ss(s);
+ std::string k, v;
+ Campos c;
+ while (std::getline(ss, k, ',') && std::getline(ss, v, ',')) c.push_back({k, v});
+ return c;
+}
+static std::string escribirCampos(Campos const& c) {
+ std::string s;
+ for (auto& p : c) {
+  if (!s.empty()) s += ",";
+  s += p.first + "," + p.second;
+ }
+ return s;
+}
+static std::string campo(Campos const& c, const char* k) {
+ for (auto& p : c) if (p.first == k) return p.second;
+ return "";
+}
+static void ponerCampo(Campos& c, const char* k, std::string const& v) {
+ for (auto& p : c) if (p.first == k) { p.second = v; return; }
+ c.push_back({k, v});
+}
+static int entero(std::string const& s) { return static_cast<int>(std::strtol(s.c_str(), nullptr, 10)); }
+static std::vector<int> gruposDe(Campos const& c) {
+ std::stringstream ss(campo(c, "57"));
+ std::string g;
+ std::vector<int> r;
+ while (std::getline(ss, g, '.')) r.push_back(entero(g));
+ return r;
+}
+
+// Boton del mod, barra y toque: van por encima de los menus del juego
+class CapaFlotante : public CCLayer {
+public:
+ std::function<bool(CCPoint)> empezar;
+ std::function<void(CCPoint)> mover;
+ std::function<void()> terminar;
+ static CapaFlotante* create() {
+  auto r = new CapaFlotante();
+  if (r->init()) { r->autorelease(); return r; }
+  delete r;
+  return nullptr;
+ }
+ bool init() override {
+  if (!CCLayer::init()) return false;
+  this->setTouchEnabled(true);
+  return true;
+ }
+ void registerWithTouchDispatcher() override {
+  CCDirector::get()->getTouchDispatcher()->addTargetedDelegate(this, -500, true);
+ }
+ bool ccTouchBegan(CCTouch* t, CCEvent*) override { return empezar && empezar(t->getLocation()); }
+ void ccTouchMoved(CCTouch* t, CCEvent*) override { if (mover) mover(t->getLocation()); }
+ void ccTouchEnded(CCTouch*, CCEvent*) override { if (terminar) terminar(); }
+ void ccTouchCancelled(CCTouch*, CCEvent*) override { if (terminar) terminar(); }
 };
 
 enum Param {
@@ -76,13 +157,14 @@ static const Familia FAMILIAS[10] = {
 
 struct Boton {
  CCMenuItemSpriteExtra* item;
- CCDrawNode* caja;
+ NineSlice* caja;
  CCLabelBMFont* label;
  int pestana;
  int accion;
  CCLabelBMFont* desc = nullptr;
  CCSprite* icono = nullptr;
  int iconoDe = -1;
+ int estilo = -1;
 };
 struct Cara { CCPoint p[3]; int c1, c2; };
 struct Franja { float x0, x1, y0, y1; };
@@ -132,6 +214,10 @@ class $modify(MiEditor, EditorUI) {
   std::vector<Cara> caras;
   bool cristal = false, bordes = true, autobot = false, apretando = false;
   float antesX = 0.f;
+  bool inmortal = false, pastel = true, toque = false, linkAbierto = false, linkVisible = false, cbsAntes = false;
+  int huecos = 7;
+  CCPoint barra = {0, 0}, agarre = {0, 0};
+  CCNode* extras = nullptr;
   CCPoint flotante = {0, 0}, inicioToque = {0, 0}, centroPrevia = {0, 0};
   bool movido = false, editBarra = false;
   int pagina = 0, paginas = 1, hueco = -1;
@@ -168,6 +254,8 @@ class $modify(MiEditor, EditorUI) {
   ccColor3B fondo = {40, 125, 255};
   std::mt19937 azar{std::random_device{}()};
  };
+
+ bool esInmortal() { return m_fields->inmortal; }
 
  float* valor(int p) {
   auto f = m_fields.self();
@@ -235,21 +323,35 @@ class $modify(MiEditor, EditorUI) {
   f->menu = CCMenu::create();
   f->menu->setPosition({0, 0});
   f->raiz->addChild(f->menu, 2);
+  f->extras = CCNode::create();
+  f->raiz->addChild(f->extras, 5);
+  {
+   auto capa = CapaFlotante::create();
+   capa->empezar = [this](CCPoint p) { return empezarFlotante(p); };
+   capa->mover = [this](CCPoint p) { moverUI(p); };
+   capa->terminar = [this]() { soltarUI(); };
+   f->raiz->addChild(capa, 10);
+  }
   f->estado = texto3(0.33f);
   f->textoBarras = texto3(0.25f);
   f->textoSlider = texto3(0.32f);
 
   {
-   int def[7] = {DIBUJAR, BORRAR, BALDE, DIFUMINAR, DESHACER, REHACER, APAGAR};
-   for (int i = 0; i < 7; i++) crear(-1, Mod::get()->getSavedValue<int>(fmt::format("q{}", i), def[i]));
+   int def[10] = {DIBUJAR, BORRAR, BALDE, DIFUMINAR, DESHACER, REHACER, APAGAR, J_COPIAR, J_PEGAR, J_DUPLICAR};
+   for (int i = 0; i < 10; i++) crear(-1, Mod::get()->getSavedValue<int>(fmt::format("q{}", i), def[i]));
    auto win = CCDirector::get()->getWinSize();
-   f->flotante = CCPoint{Mod::get()->getSavedValue<float>("bx", 45.f), Mod::get()->getSavedValue<float>("by", win.height - 45)};
+   f->flotante = CCPoint{Mod::get()->getSavedValue<float>("bx", 150.f), Mod::get()->getSavedValue<float>("by", win.height - 75)};
+   f->barra = CCPoint{Mod::get()->getSavedValue<float>("barx", win.width / 2), Mod::get()->getSavedValue<float>("bary", m_toolbarHeight + 24)};
+   f->huecos = Mod::get()->getSavedValue<int>("huecos", 7);
+   f->toque = Mod::get()->getSavedValue<bool>("toque", false);
+   f->pastel = Mod::get()->getSavedValue<bool>("pastel", true);
    f->pestana = 0;
   }
   for (int a : {PAG_ANT, PAG_SIG}) crear(-4, a);
   crear(-5, LINK_MENU);
+  for (int a : {UNIR_AUTO, UNIR_ULTIMO, LINK_SEL, UNIR_CAPA, SEPARAR}) crear(-6, a);
   for (int a : {CASILLA1, CASILLA2, CASILLA3, CASILLA4}) crear(-3, a);
-  for (int i = 0; i < 5; i++) crear(-2, PESTANA + i);
+  for (int i = 0; i < 6; i++) crear(-2, PESTANA + i);
   auto grupo = [this](int p, std::initializer_list<int> lista) { for (int a : lista) crear(p, a); };
   auto P = [](int p) { return PARAM + p; };
   grupo(0, {TIPO, P(P_TAM), P(P_OPAC), P(P_SEPAR), P(P_SEPAZAR), P(P_DISP), P(P_PREDIC), P(P_OBJS), PREVIA});
@@ -274,9 +376,11 @@ class $modify(MiEditor, EditorUI) {
   grupo(14, {TEMA, COL_ACENTO, COL_PANEL, COL_TEXTO, P(P_REDONDO), P(P_TEXTO), P(P_TRANSP), SONIDO, P(P_VOL), P(P_TONOSON),
    SON_EVENTO, SON_ARCHIVO, SON_PROBAR});
 
-  grupo(19, {CRISTAL, CARA_PINTAR, CARA_MOVER, BORDES, COLOR, COLOR2, AUTO});
-  grupo(17, {T_MOVE, T_ALPHA, T_PULSE, T_ROTATE, T_TOGGLE, T_SCALE, T_SHAKE, TRIGGER, A_TRIGGERS, PARALAX});
-  grupo(18, {AUTO, UNIR_AUTO, UNIR_ULTIMO, UNIR_CAPA, SEPARAR, EDIT_BARRA, APAGAR});
+  grupo(19, {GEMA, CRISTAL, PASTEL, CARA_PINTAR, CARA_MOVER, BORDES, COLOR, COLOR2, P(P_CAPAGRAD), GRAD_SEL, GRAD_A, GRAD_B});
+  grupo(20, {TRIGGER, A_TRIGGERS, PARALAX});
+  for (int i = 0; i < TOTAL_TRIGGERS; i++) crear(20, TRIG + i);
+  grupo(18, {AUTOPASAR, INMORTAL, AUTO, TOQUE, EDIT_BARRA, BARRA_MENOS, BARRA_MAS, J_COPIAR, J_PEGAR, J_DUPLICAR,
+   J_BORRARSEL, J_DESEL, J_PLAY, J_ZOOMMAS, J_ZOOMMENOS, LINK_SEL, UNIR_AUTO, UNIR_ULTIMO, UNIR_CAPA, SEPARAR, APAGAR});
 
   f->listo = true;
   actualizar();
@@ -294,7 +398,9 @@ class $modify(MiEditor, EditorUI) {
  void crear(int pestana, int accion) {
   auto nodo = CCNode::create();
   nodo->setContentSize({64.f, 24.f});
-  auto caja = CCDrawNode::create();
+  auto caja = NineSlice::create("GJ_button_01.png");
+  caja->setContentSize({64.f, 24.f});
+  caja->setPosition({32.f, 12.f});
   nodo->addChild(caja);
   auto label = CCLabelBMFont::create("-", "bigFont.fnt");
   label->setPosition({32.f, 13.f});
@@ -346,10 +452,11 @@ class $modify(MiEditor, EditorUI) {
 
  std::string texto(int a) {
   auto f = m_fields.self();
-  static const char* tabs[] = {"Pincel", "Brochas", "Formas", "Color", "Textura", "Trazo", "Capas", "Anim", "Optim", "3D", "Galeria", "Vista", "FX", "Difumina", "Estilo", "Rellenar", "Moldear"};
+  static const char* tabs[] = {"Pincel", "Dibujo", "Efectos", "Nivel", "Triggers", "Ajustes"};
   static const char* tipos[] = {"Normal", "Difuso", "Glow"};
   static const char* sonidos[] = {"Mudo", "Son Suave", "Son Arcade", "Son Cofre", "Son Magia", "Son Retro", "Son Propio"};
   static const char* temas[] = {"Amarillo", "Cian", "Rosa", "Verde", "Blanco", "Naranja", "Violeta", "Rojo", "Propio"};
+  if (a >= TRIG) return a - TRIG < TOTAL_TRIGGERS ? TRIGGERS[a - TRIG].nombre : "";
   if (a >= PARAM) return conValor(a - PARAM);
   if (a >= FAMILIA) return FAMILIAS[a - FAMILIA].nombre;
   if (a >= PESTANA) return tabs[a - PESTANA];
@@ -474,13 +581,30 @@ class $modify(MiEditor, EditorUI) {
    case CARA_PINTAR: return "Pintar cara";
    case CARA_MOVER: return "Mover punta";
    case BORDES: return siNo("Bordes", f->bordes);
-   case AUTO: return siNo("Jugar solo", f->autobot);
+   case AUTO: return siNo("Saltar solo", f->autobot);
+   case INMORTAL: return siNo("Inmortal", f->inmortal);
+   case AUTOPASAR: return siNo("Auto pasar", f->autobot && f->inmortal);
+   case LINK_SEL: return "Unir selec";
+   case GEMA: return "Gema lista";
+   case PASTEL: return f->pastel ? "Tono pastel" : "Mis colores";
+   case BARRA_MENOS: return "Hueco -";
+   case BARRA_MAS: return "Hueco +";
+   case TOQUE: return siNo("Toque ya", f->toque);
+   case J_COPIAR: return "Copiar obj";
+   case J_PEGAR: return "Pegar";
+   case J_DUPLICAR: return "Clonar";
+   case J_BORRARSEL: return "Borrar sel";
+   case J_DESEL: return "Soltar sel";
+   case J_PLAY: return "Probar nivel";
+   case J_ZOOMMAS: return "Zoom +";
+   case J_ZOOMMENOS: return "Zoom -";
    default: return "";
   }
  }
 
  bool encendido(int a) {
   auto f = m_fields.self();
+  if (a >= TRIG) return false;
   if (a >= PARAM) return f->param == a - PARAM;
   if (a >= FAMILIA) return f->familia == a - FAMILIA;
   if (a >= PESTANA) return f->pestana == a - PESTANA;
@@ -498,6 +622,11 @@ class $modify(MiEditor, EditorUI) {
    case CRISTAL: return f->cristal;
    case BORDES: return f->bordes;
    case AUTO: return f->autobot;
+   case INMORTAL: return f->inmortal;
+   case AUTOPASAR: return f->autobot && f->inmortal;
+   case PASTEL: return f->pastel;
+   case TOQUE: return f->toque;
+   case EDIT_BARRA: return f->editBarra;
    case CARA_PINTAR: return f->difuminar && f->modoDif == 6;
    case CARA_MOVER: return f->difuminar && f->modoDif == 7;
    case MOLD_EMPUJAR: case MOLD_INFLAR: case MOLD_PINCHAR: case MOLD_REMOLINO:
@@ -517,6 +646,7 @@ class $modify(MiEditor, EditorUI) {
 
  // En vertical los botones se giran 90 grados y forman columnas a la derecha
  char const* descripcion(int a) {
+  if (a >= TRIG) return a - TRIG < TOTAL_TRIGGERS && TRIGGERS[a - TRIG].grupo ? "Seleccion o capa" : "Efecto de nivel";
   if (a >= PARAM) return "Elegi y desliza arriba";
   switch (a) {
    case DIBUJAR: return "Trazos a mano hechos de objetos";
@@ -534,66 +664,105 @@ class $modify(MiEditor, EditorUI) {
    case CRISTAL: return "Rodea una forma con el dedo";
    case CARA_PINTAR: return "Usa Color 1 y Color 2";
    case CARA_MOVER: return "Arrastra una esquina";
-   case AUTO: return "Salta solo al probar (cubo)";
+   case AUTO: return "Salta al probar";
+   case AUTOPASAR: return "Salta solo y no muere";
+   case INMORTAL: return "No morir al probar";
+   case GEMA: return "La figura de la foto";
+   case PASTEL: return "Rosa y lila, o Color 1 y 2";
+   case TOQUE: return "Sin retraso al dibujar";
    case MOLD_EMPUJAR: case MOLD_INFLAR: case MOLD_PINCHAR: case MOLD_REMOLINO: return "Arrastra para deformar";
    default: return "Toca para usar";
   }
  }
 
  char const* textura(int a) {
+  if (a >= TRIG) return "GJ_plusBtn_001.png";
   switch (a) {
    case DIBUJAR: return "GJ_paintBtn_001.png";
-   case BORRAR: case VACIAR: return "GJ_trashBtn_001.png";
+   case BORRAR: case VACIAR: case J_BORRARSEL: return "GJ_trashBtn_001.png";
    case DESHACER: return "GJ_undoBtn_001.png";
    case REHACER: return "GJ_redoBtn_001.png";
-   case COLOR: case COLOR2: case BALDE: return "GJ_colorBtn_001.png";
+   case COLOR: case COLOR2: case BALDE: case FONDO: case COL_ACENTO: case COL_PANEL: case COL_TEXTO: return "GJ_colorBtn_001.png";
    case APAGAR: return "GJ_closeBtn_001.png";
-   case GUARDAR: case INSERTAR: return "GJ_plusBtn_001.png";
+   case GUARDAR: case INSERTAR: case GEMA: return "GJ_plusBtn_001.png";
+   case J_COPIAR: case J_PEGAR: case J_DUPLICAR: case DUPLICAR: return "GJ_duplicateBtn_001.png";
+   case J_DESEL: return "GJ_deleteBtn_001.png";
+   case J_PLAY: case PLAY: case AUTOPASAR: case AUTO: return "GJ_playEditorBtn_001.png";
+   case J_ZOOMMAS: return "GJ_zoomInBtn_001.png";
+   case J_ZOOMMENOS: return "GJ_zoomOutBtn_001.png";
+   case LINK_MENU: case LINK_SEL: case UNIR_AUTO: case UNIR_ULTIMO: case UNIR_CAPA: return "gj_linkBtn_001.png";
+   case SEPARAR: return "gj_linkBtnOff_001.png";
+   case INMORTAL: return "GJ_heartIcon_001.png";
+   case FX_ESPEJOH: return "edit_flipXBtn_001.png";
+   case FX_ESPEJOV: return "edit_flipYBtn_001.png";
+   case GIRO_MENOS: return "edit_ccwBtn_001.png";
+   case GIRO_MAS: return "edit_cwBtn_001.png";
+   case SUBIR: return "edit_upBtn_001.png";
+   case BAJAR: return "edit_downBtn_001.png";
    default: return "GJ_optionsBtn_001.png";
   }
  }
 
- // Da forma a un boton: tamano, textos, icono y colores
- void vestir(Boton& b, CCSize t, bool tarjeta) {
+ // Da forma a un boton: tamano, textura del juego, icono y textos
+ // forma: 0 normal, 1 tarjeta con descripcion, 2 cuadrado de la barra
+ void vestir(Boton& b, CCSize t, int forma) {
   auto f = m_fields.self();
   auto nodo = b.caja->getParent();
   nodo->setContentSize(t);
   b.item->setContentSize(t);
   nodo->setPosition({t.width / 2, t.height / 2});
   bool on = encendido(b.accion);
-  auto c = ccc4FFromccc3B(acentoTema());
-  b.caja->clear();
-  cajita(b.caja, {1, 1}, {t.width - 1, t.height - 1},
-   on ? ccColor4F{0.24f, 0.24f, 0.28f, 1.f} : ccColor4F{0.10f, 0.10f, 0.12f, f->transp},
-   on ? c : ccColor4F{1.f, 1.f, 1.f, 0.14f});
+  // Verde = normal, celeste = activo, gris = pestana sin elegir
+  int estilo = on ? 1 : (b.pestana == -2 ? 2 : 0);
+  if (b.estilo != estilo) {
+   static char const* const ARCHIVOS[] = {"GJ_button_01.png", "GJ_button_02.png", "GJ_button_04.png"};
+   b.caja->removeFromParent();
+   b.caja = NineSlice::create(ARCHIVOS[estilo]);
+   nodo->addChild(b.caja, 0);
+   b.estilo = estilo;
+  }
+  float s = t.height < 30 ? 0.55f : 0.7f;
+  b.caja->setScale(s);
+  b.caja->setContentSize({t.width / s, t.height / s});
+  b.caja->setAnchorPoint({0.5f, 0.5f});
+  b.caja->setPosition({t.width / 2, t.height / 2});
   if (b.iconoDe != b.accion) {
    if (b.icono) b.icono->removeFromParent();
    b.icono = nullptr;
    b.iconoDe = b.accion;
-   if (b.accion < PARAM && !(b.accion >= PESTANA && b.accion < PESTANA + 20)) {
+   if (b.accion >= TRIG || (b.accion < PARAM && !(b.accion >= PESTANA && b.accion < PESTANA + 20))) {
     if (auto marco = CCSpriteFrameCache::sharedSpriteFrameCache()->spriteFrameByName(textura(b.accion))) {
      b.icono = CCSprite::createWithSpriteFrame(marco);
      if (b.icono) nodo->addChild(b.icono, 1);
     }
    }
   }
+  bool cuadrado = forma == 2, tarjeta = forma == 1;
   float margen = 5.f;
   if (b.icono) {
-   b.icono->setScale(15.f / std::max(1.f, b.icono->getContentSize().width));
-   b.icono->setPosition({11.f, t.height / 2});
-   margen = 22.f;
+   auto tam = b.icono->getContentSize();
+   b.icono->setScale((cuadrado ? 21.f : 19.f) / std::max({1.f, tam.width, tam.height}));
+   b.icono->setPosition(cuadrado ? CCPoint{t.width / 2, t.height - 14} : CCPoint{14.f, t.height / 2});
+   b.icono->setVisible(true);
+   if (!cuadrado) margen = 26.f;
   }
   b.label->setString(texto(b.accion).c_str());
-  b.label->setColor(on ? acentoTema() : ccColor3B{255, 255, 255});
-  b.label->limitLabelWidth(t.width - margen - 4, 0.34f * f->letra, 0.1f);
-  b.label->setAnchorPoint({tarjeta ? 0.f : 0.5f, 0.5f});
-  b.label->setPosition({tarjeta ? margen : margen + (t.width - margen - 4) / 2, tarjeta ? t.height - 11 : t.height / 2});
+  b.label->setColor({255, 255, 255});
+  if (cuadrado) {
+   b.label->limitLabelWidth(t.width - 6, 0.25f * f->letra, 0.08f);
+   b.label->setAnchorPoint({0.5f, 0.5f});
+   b.label->setPosition({t.width / 2, 8.f});
+  } else {
+   b.label->limitLabelWidth(t.width - margen - 5, 0.34f * f->letra, 0.1f);
+   b.label->setAnchorPoint({tarjeta ? 0.f : 0.5f, 0.5f});
+   b.label->setPosition({tarjeta ? margen : margen + (t.width - margen - 4) / 2, tarjeta ? t.height - 11 : t.height / 2 + 1});
+  }
   b.desc->setVisible(tarjeta);
   if (tarjeta) {
    b.desc->setString(descripcion(b.accion));
    b.desc->setAnchorPoint({0.f, 0.5f});
-   b.desc->setColor({170, 170, 180});
-   b.desc->limitLabelWidth(t.width - margen - 4, 0.42f, 0.1f);
+   b.desc->setColor({255, 255, 255});
+   b.desc->limitLabelWidth(t.width - margen - 5, 0.45f, 0.1f);
    b.desc->setPosition({margen, 10.f});
   }
  }
@@ -601,9 +770,9 @@ class $modify(MiEditor, EditorUI) {
  void actualizar() {
   auto f = m_fields.self();
   auto win = CCDirector::get()->getWinSize();
-  static std::vector<std::vector<int>> const CATS = {{0, 1, 4, 5}, {19, 2, 3, 15, 6}, {12, 13, 16}, {17, 9, 10, 7, 8}, {18, 11, 14}};
-  static char const* const NOMBRES[] = {"Pincel", "Dibujo", "Efectos", "Nivel", "Ajustes"};
-  int cat = f->pestana % 5;
+  static std::vector<std::vector<int>> const CATS = {{0, 1, 4, 5}, {19, 2, 3, 15, 6}, {12, 13, 16}, {9, 10, 7, 8}, {20}, {18, 11, 14}};
+  static char const* const NOMBRES[] = {"Pincel", "Dibujo", "Efectos", "Nivel", "Triggers", "Ajustes"};
+  int cat = f->pestana % 6;
   bool conPrevia = f->previa || cat == 3;
   float W = std::min(440.f, win.width - 40), H = win.height - 78;
   CCPoint a = {std::max(0.f, (win.width - W) / 2 + f->dx), std::max(0.f, 8.f + f->dy)};
@@ -630,41 +799,46 @@ class $modify(MiEditor, EditorUI) {
    bool ver = f->abierto;
    CCPoint pos = {0, 0};
    if (b.pestana == -1) {
-    float e = std::min(1.f, (win.width - 10) / (7 * 62.f));
-    ver = true;
-    vestir(b, {60.f, 24.f}, false);
-    if (f->editBarra && f->hueco == static_cast<int>(i))
-     cajita(b.caja, {1, 1}, {59, 23}, ccc4FFromccc3B(acentoTema()), {1.f, 1.f, 1.f, 1.f});
+    float e = std::min(1.f, (win.width - 50) / (f->huecos * 44.f));
+    ver = q < f->huecos;
+    vestir(b, {42.f, 36.f}, 2);
+    if (f->editBarra && f->hueco == static_cast<int>(i)) b.caja->setColor({255, 140, 140});
+    else b.caja->setColor({255, 255, 255});
     b.item->setScale(e);
     b.item->m_baseScale = e;
-    pos = CCPoint{win.width / 2 + (q++ - 3) * 62.f * e, win.height - 15};
+    pos = CCPoint{f->barra.x + (q++ - (f->huecos - 1) / 2.f) * 44.f * e, f->barra.y};
    } else if (b.pestana == -3) {
     int n = b.accion - CASILLA1;
     ver = !f->abierto && activo();
-    vestir(b, {50.f, 24.f}, false);
+    vestir(b, {50.f, 24.f}, 0);
     if (b.icono) b.icono->setVisible(false);
     pos = CCPoint{f->horizontal ? win.width - 172.f : 172.f, win.height / 2 + (1.5f - n) * 30.f - 10.f};
    } else if (b.pestana == -2) {
     int n = t++;
-    vestir(b, {lado - 12, 30.f}, false);
+    vestir(b, {lado - 12, 30.f}, 0);
     b.label->setString(NOMBRES[n]);
     pos = CCPoint{a.x + lado / 2, b2.y - 40 - n * 34.f};
    } else if (b.pestana == -4) {
     ver = f->abierto && f->paginas > 1;
-    vestir(b, {50.f, 20.f}, false);
+    vestir(b, {50.f, 20.f}, 0);
     if (b.icono) b.icono->setVisible(false);
     pos = CCPoint{b2.x - (b.accion == PAG_ANT ? 88.f : 32.f), a.y + 14};
    } else if (b.pestana == -5) {
-    ver = !f->abierto && !activo() && m_linkBtn && m_linkBtn->isVisible() && m_linkBtn->getParent();
-    vestir(b, {44.f, 20.f}, false);
+    ver = hayLink();
+    vestir(b, {46.f, 22.f}, 0);
     if (b.icono) b.icono->setVisible(false);
-    if (ver) pos = f->raiz->convertToNodeSpace(m_linkBtn->getParent()->convertToWorldSpace(m_linkBtn->getPosition())) + CCPoint{0, 30};
+    if (ver) pos = posLink() + CCPoint{0, 30};
+   } else if (b.pestana == -6) {
+    ver = f->linkAbierto && hayLink();
+    vestir(b, {90.f, 26.f}, 0);
+    int n = b.accion == UNIR_AUTO ? 0 : b.accion == UNIR_ULTIMO ? 1 : b.accion == LINK_SEL ? 2 : b.accion == UNIR_CAPA ? 3 : 4;
+    if (ver) pos = posLink() + CCPoint{75.f, 58.f - n * 28.f};
    } else {
     auto it = std::find(tarjetas.begin(), tarjetas.end(), i);
     int n = it == tarjetas.end() ? -1 : static_cast<int>(it - tarjetas.begin()) - f->pagina * porPagina;
     ver = f->abierto && n >= 0 && n < porPagina;
     if (ver) {
-     vestir(b, {ancho, 33.f}, true);
+     vestir(b, {ancho, 33.f}, 1);
      pos = CCPoint{a.x + lado + ancho / 2 + (n % 2) * (ancho + 6), arriba - 18 - (n / 2) * 36.f};
     }
    }
@@ -676,7 +850,9 @@ class $modify(MiEditor, EditorUI) {
   f->panelA = a;
   f->panelB = b2;
   if (f->abierto) {
-   cajita(f->panel, a, b2, {0.04f, 0.04f, 0.05f, std::max(0.9f, f->transp)}, {1.f, 1.f, 1.f, 0.2f});
+   // Azul oscuro como la barra de construccion del juego
+   cajita(f->panel, a, b2, {0.02f, 0.07f, 0.2f, std::max(0.85f, f->transp)}, {0.f, 0.f, 0.f, 1.f});
+   cajita(f->panel, a + CCPoint{3, 3}, b2 - CCPoint{3, 3}, {0.f, 0.f, 0.f, 0.f}, {0.25f, 0.55f, 1.f, 0.9f});
    f->panel->drawSegment({a.x + lado, a.y + 10}, {a.x + lado, b2.y - 10}, 0.5f, {1.f, 1.f, 1.f, 0.15f});
    f->panel->drawSegment({a.x + lado + 8, b2.y - 20}, {b2.x - 10, b2.y - 20}, 0.5f, {1.f, 1.f, 1.f, 0.15f});
    // Agarradera para arrastrar el panel
@@ -722,10 +898,7 @@ class $modify(MiEditor, EditorUI) {
   auto f = m_fields.self();
   f->barras->clear();
   auto fl = f->flotante;
-  f->barras->drawDot(fl, 20.f, ccc4FFromccc3B(acentoTema()));
-  f->barras->drawDot(fl, 17.f, {0.07f, 0.07f, 0.09f, 1.f});
-  f->barras->drawSegment(fl + CCPoint{-6, -6}, fl + CCPoint{7, 7}, 3.f, ccc4FFromccc3B(acentoTema()));
-  f->barras->drawDot(fl + CCPoint{-8, -8}, 2.f, {1.f, 1.f, 1.f, 1.f});
+  dibujarExtras(fl);
   bool lados = activo() && !f->abierto;
   f->textoBarras->setVisible(lados);
   f->textoSlider->setVisible(f->abierto);
@@ -779,12 +952,6 @@ class $modify(MiEditor, EditorUI) {
  // Devuelve true si el toque era para la interfaz del mod
  bool tocarUI(CCPoint p) {
   auto f = m_fields.self();
-  if (ccpDistance(p, f->flotante) <= 24.f) {
-   f->toqueUI = 7;
-   f->inicioToque = p;
-   f->movido = false;
-   return true;
-  }
   if (f->abierto) {
    CCPoint s = puntoSlider(0);
    if (p.x >= s.x - 14 && p.x <= s.x + 214 && std::abs(p.y - s.y) <= 13) { f->toqueUI = 1; return true; }
@@ -823,6 +990,14 @@ class $modify(MiEditor, EditorUI) {
    float d = (p.x - f->ultimoUI.x) + (p.y - f->ultimoUI.y);
    f->ultimoUI = p;
    girarVista(d * 0.8f);
+  } else if (f->toqueUI == 8) {
+   auto win = CCDirector::get()->getWinSize();
+   if (ccpDistance(p, f->inicioToque) > 8.f) f->movido = true;
+   if (!f->movido) return;
+   float medio = std::min(win.width - 50, f->huecos * 44.f) / 2;
+   // Se deja siempre visible la agarradera
+   f->barra = CCPoint{std::clamp(p.x + f->agarre.x, medio + 26, std::max(medio + 26, win.width - medio)), std::clamp(p.y, 20.f, win.height - 20)};
+   actualizar();
   } else if (f->toqueUI == 7) {
    auto win = CCDirector::get()->getWinSize();
    if (ccpDistance(p, f->inicioToque) > 8.f) f->movido = true;
@@ -848,6 +1023,16 @@ class $modify(MiEditor, EditorUI) {
  void soltarUI() {
   auto f = m_fields.self();
   f->dedoUI = nullptr;
+  if (f->toqueUI == 8) {
+   if (!f->movido) {
+    f->editBarra = !f->editBarra;
+    f->hueco = -1;
+    if (f->editBarra) aviso("Toca un hueco de la barra y despues una accion");
+   }
+   Mod::get()->setSavedValue<float>("barx", f->barra.x);
+   Mod::get()->setSavedValue<float>("bary", f->barra.y);
+  }
+  if (f->toqueUI == 9) alternarToque();
   if (f->toqueUI == 7) {
    if (!f->movido) f->abierto = !f->abierto;
    Mod::get()->setSavedValue<float>("bx", f->flotante.x);
@@ -944,7 +1129,14 @@ class $modify(MiEditor, EditorUI) {
   std::vector<Pieza> piezas;
   std::stringstream ss(datos);
   std::string objeto;
+  std::vector<Campos> degradados;
+  std::map<int, CCPoint> esquinas;
   while (std::getline(ss, objeto, ';')) {
+   auto c = leerCampos(objeto);
+   if (campo(c, "1") == "2903") { degradados.push_back(c); continue; }
+   CCPoint donde = {std::strtof(campo(c, "2").c_str(), nullptr), std::strtof(campo(c, "3").c_str(), nullptr)};
+   for (int g : gruposDe(c)) esquinas[g] = donde;
+   if (campo(c, "135") == "1") continue;
    std::stringstream so(objeto);
    std::string k, v;
    Pieza p = {0, 0, 0, 1, 1, 0, 0, 0, 1};
@@ -969,13 +1161,33 @@ class $modify(MiEditor, EditorUI) {
    }
    if (p.id > 0) piezas.push_back(p);
   }
-  if (piezas.empty()) return;
-  float x0 = piezas[0].x, x1 = x0, y0 = piezas[0].y, y1 = y0;
+  if (piezas.empty() && esquinas.empty()) return;
+  float x0 = 1e9f, x1 = -1e9f, y0 = 1e9f, y1 = -1e9f;
+  for (auto& e : esquinas) {
+   x0 = std::min(x0, e.second.x); x1 = std::max(x1, e.second.x);
+   y0 = std::min(y0, e.second.y); y1 = std::max(y1, e.second.y);
+  }
   for (auto& p : piezas) {
    x0 = std::min(x0, p.x - 15 * std::abs(p.ex)); x1 = std::max(x1, p.x + 15 * std::abs(p.ex));
    y0 = std::min(y0, p.y - 15 * std::abs(p.ey)); y1 = std::max(y1, p.y + 15 * std::abs(p.ey));
   }
   float k = std::min({1.f, 190.f / std::max(1.f, x1 - x0), 70.f / std::max(1.f, y1 - y0)});
+  auto caras = CCDrawNode::create();
+  f->fotos->addChild(caras, -1);
+  for (auto& d : degradados) {
+   ccColor3B uno = {255, 255, 255}, dos = uno;
+   if (colores.count(entero(campo(d, "21")))) uno = colores[entero(campo(d, "21"))];
+   if (colores.count(entero(campo(d, "22")))) dos = colores[entero(campo(d, "22"))];
+   std::vector<CCPoint> v;
+   for (auto n : {"203", "204", "206", "205"}) {
+    auto it = esquinas.find(entero(campo(d, n)));
+    if (it == esquinas.end()) continue;
+    CCPoint q = {centro.x + (it->second.x - (x0 + x1) / 2) * k, centro.y + (it->second.y - (y0 + y1) / 2) * k};
+    if (v.empty() || ccpDistance(v.back(), q) > 0.1f) v.push_back(q);
+   }
+   ccColor4F medio = {(uno.r + dos.r) / 510.f, (uno.g + dos.g) / 510.f, (uno.b + dos.b) / 510.f, 1.f};
+   if (v.size() >= 3) caras->drawPolygon(v.data(), static_cast<unsigned int>(v.size()), medio, 0.3f, {1.f, 1.f, 1.f, 0.8f});
+  }
   size_t salto = piezas.size() / 500 + 1;
   for (size_t i = 0; i < piezas.size(); i += salto) {
    auto& p = piezas[i];
@@ -1082,9 +1294,10 @@ class $modify(MiEditor, EditorUI) {
     if (b.item != sender) continue;
     if (b.pestana == -1) {
      f->hueco = static_cast<int>(i);
+     f->abierto = true;
      return actualizar();
     }
-    if (b.pestana >= 0 && a != EDIT_BARRA && a < PARAM && f->hueco >= 0) {
+    if (b.pestana >= 0 && a != EDIT_BARRA && (a < PARAM || a >= TRIG) && !(a >= PESTANA && a < PARAM) && f->hueco >= 0) {
      int n = 0;
      for (int j = 0; j < f->hueco; j++) if (f->botones[j].pestana == -1) n++;
      f->botones[f->hueco].accion = a;
@@ -1095,7 +1308,8 @@ class $modify(MiEditor, EditorUI) {
     }
    }
   }
-  if (a >= PARAM) f->param = a - PARAM;
+  if (a >= TRIG) { if (a - TRIG < TOTAL_TRIGGERS) triggerDe(a - TRIG); evento = 6; }
+  else if (a >= PARAM) f->param = a - PARAM;
   else if (a >= FAMILIA) { f->familia = a - FAMILIA; usarPincel(); }
   else if (a >= PESTANA) { f->pagina = 0; f->pestana = a - PESTANA; evento = 1; }
   else if (a >= LIBRE && a <= DEGRADADO) f->forma = a - LIBRE;
@@ -1143,9 +1357,31 @@ class $modify(MiEditor, EditorUI) {
    }
    case BORDES: f->bordes = !f->bordes; break;
    case AUTO: f->autobot = !f->autobot; if (!f->autobot) soltarSalto(); break;
-   case LINK_MENU: f->abierto = true; f->pestana = 4; f->pagina = 0; evento = 2; break;
-   case T_MOVE: case T_ALPHA: case T_PULSE: case T_ROTATE: case T_TOGGLE: case T_SCALE: case T_SHAKE:
-    triggerDe(a); evento = 6; break;
+   case LINK_MENU: f->linkAbierto = !f->linkAbierto; evento = 2; break;
+   case LINK_SEL: unirSeleccion(); evento = 7; break;
+   case INMORTAL: f->inmortal = !f->inmortal; break;
+   case AUTOPASAR: {
+    bool prender = !(f->autobot && f->inmortal);
+    f->autobot = f->inmortal = prender;
+    if (!prender) soltarSalto();
+    else aviso("Dale a probar el nivel");
+    break;
+   }
+   case GEMA: crearGema(); evento = 7; break;
+   case PASTEL: f->pastel = !f->pastel; Mod::get()->setSavedValue<bool>("pastel", f->pastel); break;
+   case BARRA_MENOS: case BARRA_MAS:
+    f->huecos = std::clamp(f->huecos + (a == BARRA_MAS ? 1 : -1), 3, 10);
+    Mod::get()->setSavedValue<int>("huecos", f->huecos);
+    break;
+   case TOQUE: alternarToque(); break;
+   case J_COPIAR: this->doCopyObjects(false); break;
+   case J_PEGAR: this->doPasteObjects(false); break;
+   case J_DUPLICAR: this->onDuplicate(nullptr); break;
+   case J_BORRARSEL: this->onDeleteSelected(nullptr); break;
+   case J_DESEL: this->deselectAll(); break;
+   case J_PLAY: cambiarModo(false, false, false); f->abierto = false; this->onPlaytest(nullptr); break;
+   case J_ZOOMMAS: this->zoomIn(nullptr); break;
+   case J_ZOOMMENOS: this->zoomOut(nullptr); break;
    case APAGAR: apagarTodo(); evento = 2; break;
    case CASILLA1: case CASILLA2: case CASILLA3: case CASILLA4: usarCasilla(a - CASILLA1); break;
    case REL_TRI: f->relTri = !f->relTri; if (f->relTri) f->relleno = true; break;
@@ -1279,6 +1515,8 @@ class $modify(MiEditor, EditorUI) {
   cambiarModo(false, false, false);
   f->copiando = f->play = f->animar = f->fondoElegido = f->abierto = false;
   f->casilla = -1;
+  f->inmortal = f->autobot = f->linkAbierto = f->editBarra = false;
+  soltarSalto();
   f->dedoUI = f->dedoCopia = nullptr;
   f->toqueUI = 0;
   for (int i = 0; i < 99; i++) {
@@ -1355,6 +1593,15 @@ class $modify(MiEditor, EditorUI) {
 
  void cadaCuadro(float dt) {
   if (activo()) ocultarHUD();
+  auto f = m_fields.self();
+  // Durante la prueba del nivel el mod no tapa la pantalla
+  f->raiz->setVisible(m_editorLayer->m_playbackMode != PlaybackMode::Playing);
+  if (f->toque) m_editorLayer->m_clickBetweenSteps = true;
+  if (hayLink() != f->linkVisible) {
+   f->linkVisible = hayLink();
+   if (!f->linkVisible) f->linkAbierto = false;
+   actualizar();
+  }
   if (m_fields->play) m_fields->tiempo += dt;
   jugarSolo(dt);
   aplicarVista();
@@ -1928,7 +2175,7 @@ class $modify(MiEditor, EditorUI) {
    nuevoPaso();
    return crearCristal(f->trazo);
   }
-  if (f->forma == 0) predecir();
+  if (f->forma == 0 && !f->toque) predecir();
   nuevoPaso();
   if (f->relleno && f->relTri && cerrado(f->trazo)) rellenarTriangulos(f->trazo);
   if (f->uno && f->forma > 0) {
@@ -2100,7 +2347,8 @@ class $modify(MiEditor, EditorUI) {
 
  int canalNuevo(ccColor3B c) {
   int id = Mod::get()->getSavedValue<int>(clave("canal"), 600);
-  if (id > 890) id = 600;
+  if (id > 890 || id < 100) id = 100;
+  if (id >= 500 && id <= 507) id = 508;
   Mod::get()->setSavedValue<int>(clave("canal"), id + 1);
   prepararCanal(id, c, 1.f, false);
   return id;
@@ -2283,23 +2531,26 @@ class $modify(MiEditor, EditorUI) {
   crearTexto(fmt::format("1,901,2,15,3,{},10,999,51,{},141,1,143,{:.2f};", 465 + m_fields->capa * 30, grupo, m_fields->fuerza / 100.f));
  }
 
- void triggerDe(int a) {
-  int g = agrupar();
-  if (!g) return;
+ void triggerDe(int i) {
+  auto& t = TRIGGERS[i];
+  int g = 0;
+  if (t.grupo) {
+   g = agrupar();
+   if (!g) return;
+  } else nuevoPaso();
   auto win = CCDirector::get()->getWinSize();
   CCPoint p = enElNivel(CCPoint{win.width / 2, win.height / 2});
-  auto c = m_fields->color;
-  std::string extra;
-  int id = 901;
-  if (a == T_MOVE) extra = "10,1,28,30,29,0";
-  if (a == T_ALPHA) { id = 1007; extra = "10,1,35,0.5"; }
-  if (a == T_PULSE) { id = 1006; extra = fmt::format("52,1,7,{},8,{},9,{},45,0.3,46,0.3,47,0.3", int(c.r), int(c.g), int(c.b)); }
-  if (a == T_ROTATE) { id = 1346; extra = fmt::format("10,2,68,360,71,{}", g); }
-  if (a == T_TOGGLE) { id = 1049; extra = "56,0"; }
-  if (a == T_SCALE) { id = 2067; extra = "10,1,150,1.5,151,1.5"; }
-  if (a == T_SHAKE) { id = 1520; extra = "10,0.5,75,3"; }
-  crearTexto(fmt::format("1,{},2,{},3,{},51,{},{};", id, p.x, p.y, g, extra));
-  aviso(fmt::format("Trigger puesto para el grupo {}", g));
+  std::string s = fmt::format("1,{},2,{},3,{}", t.id, p.x, p.y);
+  if (g) s += fmt::format(",51,{}", g);
+  if (t.extra[0]) s += fmt::format(",{}", t.extra);
+  if (t.id == 1006) {
+   auto c = m_fields->color;
+   s += fmt::format(",7,{},8,{},9,{}", int(c.r), int(c.g), int(c.b));
+  }
+  if (t.id == 1346) s += fmt::format(",71,{}", g);
+  crearTexto(s + ";");
+  if (g) aviso(fmt::format("Trigger {} para el grupo {}", t.nombre, g));
+  else aviso(fmt::format("Trigger {} puesto", t.nombre));
  }
 
  int agrupar() {
@@ -2310,7 +2561,9 @@ class $modify(MiEditor, EditorUI) {
   }
   if (lista.empty()) lista = deCapa(f->capa);
   lista.erase(std::remove_if(lista.begin(), lista.end(), [](GameObject* o) {
-   return o->m_objectID == 899 || o->m_objectID == 901 || o->m_objectID == 2903;
+   if (o->m_objectID == 899 || o->m_objectID == 2903) return true;
+   for (auto& t : TRIGGERS) if (t.id == o->m_objectID) return true;
+   return false;
   }), lista.end());
   if (!revisarCantidad(lista)) return 0;
   this->deselectAll();
@@ -2704,7 +2957,7 @@ class $modify(MiEditor, EditorUI) {
 
  void linea(CCPoint a, CCPoint b) {
   CCPoint d = b - a, m = (a + b) * 0.5f;
-  crearTexto(fmt::format("1,211,2,{},3,{},6,{},20,{},21,1011,25,100,128,{},129,0.03;",
+  crearTexto(fmt::format("1,211,2,{},3,{},6,{},20,{},21,1011,24,9,25,100,128,{},129,0.03;",
    m.x, m.y, -std::atan2(d.y, d.x) * 57.29578f, m_fields->capa, ccpLength(d) / 30.f));
  }
 
@@ -2733,10 +2986,21 @@ class $modify(MiEditor, EditorUI) {
   std::vector<int> v;
   for (auto& q : p) v.push_back(vertice(q, usados));
   static float const LUZ[] = {0.45f, 0.1f, 0.65f, -0.1f, 0.3f};
+  float xmin = p[0].x, xmax = xmin;
+  for (auto& q : p) { xmin = std::min(xmin, q.x); xmax = std::max(xmax, q.x); }
   for (size_t i = 0; i < p.size(); i++) {
    size_t j = (i + 1) % p.size();
-   int c1 = canalNuevo(sombra(f->color, LUZ[i % 5]));
-   int c2 = canalNuevo(sombra(f->color2, LUZ[(i + 2) % 5]));
+   int c1, c2;
+   if (f->pastel) {
+    // De rosa (izquierda) a lila (derecha), con cada cara un poco distinta
+    float k = ((p[i].x + p[j].x) / 2 - xmin) / std::max(1.f, xmax - xmin);
+    ccColor3B base = {mezclar(255, 185, k), mezclar(165, 185, k), mezclar(240, 255, k)};
+    c1 = canalNuevo(sombra(base, 0.15f + LUZ[i % 5]));
+    c2 = canalNuevo(sombra(base, LUZ[(i + 2) % 5] * 0.4f));
+   } else {
+    c1 = canalNuevo(sombra(f->color, LUZ[i % 5]));
+    c2 = canalNuevo(sombra(f->color2, LUZ[(i + 2) % 5]));
+   }
    triggerGradiente(c1, c2, vc, vc, v[i], v[j], numero++);
    f->caras.push_back({{centro, p[i], p[j]}, c1, c2});
   }
@@ -2805,7 +3069,139 @@ class $modify(MiEditor, EditorUI) {
   m_editorLayer->updateGradientLayers();
  }
 
- // ================= Jugar solo (cubo, prueba del editor) =================
+ // ================= Gema lista (figura tipo cristal) =================
+ void crearGema() {
+  // Puntos sacados de la foto de ejemplo (y hacia abajo)
+  static const float PUNTOS[8][2] = {{238, 183}, {280, 140}, {460, 63}, {524, 68}, {463, 146}, {324, 213}, {325, 131}, {288, 158}};
+  static const int CARAS[8][3] = {{0, 1, 7}, {0, 7, 5}, {7, 1, 6}, {7, 6, 5}, {6, 1, 2}, {6, 2, 3}, {6, 3, 4}, {6, 4, 5}};
+  static const ccColor3B TONOS[8][2] = {
+   {{255, 190, 245}, {245, 175, 240}}, {{255, 160, 235}, {255, 195, 250}}, {{255, 215, 250}, {240, 180, 245}},
+   {{250, 220, 255}, {215, 195, 255}}, {{220, 195, 255}, {200, 185, 250}}, {{240, 232, 255}, {215, 205, 252}},
+   {{225, 210, 255}, {195, 180, 250}}, {{205, 200, 255}, {180, 180, 250}}
+  };
+  auto win = CCDirector::get()->getWinSize();
+  float ancho = win.width * 0.55f;
+  std::vector<CCPoint> p;
+  for (auto& q : PUNTOS) {
+   CCPoint pantalla = {win.width / 2 + (q[0] - 381) / 286.f * ancho, win.height / 2 + 20 - (q[1] - 138) / 286.f * ancho};
+   p.push_back(enElNivel(pantalla));
+  }
+  this->deselectAll();
+  nuevoPaso();
+  int numero = Mod::get()->getSavedValue<int>(clave("grad"), 1);
+  std::unordered_set<int> usados;
+  std::vector<int> v;
+  for (auto& q : p) v.push_back(vertice(q, usados));
+  std::vector<std::pair<int, int>> bordes;
+  for (int i = 0; i < 8; i++) {
+   auto& t = CARAS[i];
+   int c1 = canalNuevo(TONOS[i][0]), c2 = canalNuevo(TONOS[i][1]);
+   triggerGradiente(c1, c2, v[t[0]], v[t[0]], v[t[1]], v[t[2]], numero++);
+   m_fields->caras.push_back({{p[t[0]], p[t[1]], p[t[2]]}, c1, c2});
+   for (int j = 0; j < 3; j++) {
+    std::pair<int, int> borde = std::minmax(t[j], t[(j + 1) % 3]);
+    if (std::find(bordes.begin(), bordes.end(), borde) == bordes.end()) bordes.push_back(borde);
+   }
+  }
+  if (m_fields->bordes) for (auto& e : bordes) linea(p[e.first], p[e.second]);
+  Mod::get()->setSavedValue<int>(clave("grad"), numero);
+  guardarCaras();
+  m_editorLayer->updateGradientLayers();
+ }
+
+ // ================= Link, boton flotante y toque =================
+ bool hayLink() {
+  return !m_fields->abierto && !activo() && m_linkBtn && m_linkBtn->isVisible() && m_linkBtn->getParent() && m_linkBtn->getParent()->isVisible();
+ }
+
+ CCPoint posLink() {
+  return m_fields->raiz->convertToNodeSpace(m_linkBtn->getParent()->convertToWorldSpace(m_linkBtn->getPosition()));
+ }
+
+ void unirSeleccion() {
+  std::vector<GameObject*> lista;
+  if (auto sel = this->getSelectedObjects()) {
+   for (auto obj : CCArrayExt<GameObject*>(sel)) lista.push_back(obj);
+  }
+  if (lista.size() < 2) return aviso("Selecciona dos o mas objetos");
+  unirLista(lista, true);
+  aviso(fmt::format("{} objetos unidos", lista.size()));
+ }
+
+ CCPoint posToque() { return m_fields->flotante + CCPoint{46.f, 0.f}; }
+ CCPoint posAgarre() {
+  auto win = CCDirector::get()->getWinSize();
+  float e = std::min(1.f, (win.width - 50) / (m_fields->huecos * 44.f));
+  return m_fields->barra - CCPoint{m_fields->huecos * 22.f * e + 13.f, 0.f};
+ }
+
+ // Boton redondo del mod, boton de toque instantaneo y agarradera de la barra
+ void dibujarExtras(CCPoint fl) {
+  auto f = m_fields.self();
+  f->extras->removeAllChildren();
+  auto boton = [&](const char* fondo, CCPoint pos, float tam, const char* icono, const char* letras) {
+   auto caja = NineSlice::create(fondo);
+   caja->setScale(0.7f);
+   caja->setContentSize({tam / 0.7f, tam / 0.7f});
+   caja->setAnchorPoint({0.5f, 0.5f});
+   caja->setPosition(pos);
+   f->extras->addChild(caja);
+   if (icono) {
+    if (auto marco = CCSpriteFrameCache::sharedSpriteFrameCache()->spriteFrameByName(icono)) {
+     auto spr = CCSprite::createWithSpriteFrame(marco);
+     auto t = spr->getContentSize();
+     spr->setScale(tam * 0.7f / std::max({1.f, t.width, t.height}));
+     spr->setPosition(pos);
+     f->extras->addChild(spr, 1);
+    }
+   }
+   if (letras) {
+    auto l = CCLabelBMFont::create(letras, "bigFont.fnt");
+    l->limitLabelWidth(tam - 6, 0.4f, 0.1f);
+    l->setPosition(pos);
+    f->extras->addChild(l, 2);
+   }
+  };
+  boton(f->abierto ? "GJ_button_02.png" : "GJ_button_01.png", fl, 38.f, "GJ_paintBtn_001.png", nullptr);
+  boton(f->toque ? "GJ_button_02.png" : "GJ_button_04.png", posToque(), 30.f, nullptr, f->toque ? "YA" : "Toque");
+  boton(f->editBarra ? "GJ_button_02.png" : "GJ_button_04.png", posAgarre(), 22.f, nullptr, "=");
+ }
+
+ void alternarToque() {
+  auto f = m_fields.self();
+  f->toque = !f->toque;
+  Mod::get()->setSavedValue<bool>("toque", f->toque);
+  if (f->toque) f->cbsAntes = m_editorLayer->m_clickBetweenSteps;
+  m_editorLayer->m_clickBetweenSteps = f->toque ? true : f->cbsAntes;
+  aviso(f->toque ? "Toque instantaneo activado" : "Toque instantaneo apagado");
+  actualizar();
+ }
+
+ // Hay una ventana abierta encima: no hay que robarle los toques
+ bool tapado() {
+  if (auto escena = CCDirector::get()->getRunningScene()) {
+   for (auto n : CCArrayExt<CCNode*>(escena->getChildren())) if (typeinfo_cast<FLAlertLayer*>(n)) return true;
+  }
+  for (auto n : CCArrayExt<CCNode*>(m_editorLayer->getChildren()))
+   if (typeinfo_cast<EditorPauseLayer*>(n) && n->isVisible()) return true;
+  return false;
+ }
+
+ bool empezarFlotante(CCPoint p) {
+  auto f = m_fields.self();
+  if (!f->raiz->isVisible() || f->dedoUI || f->toqueUI || f->dedo1 || tapado()) return false;
+  if (ccpDistance(p, f->flotante) <= 24.f) f->toqueUI = 7;
+  else if (ccpDistance(p, posToque()) <= 18.f) f->toqueUI = 9;
+  else if (ccpDistance(p, posAgarre()) <= 16.f) {
+   f->toqueUI = 8;
+   f->agarre = f->barra - p;
+  } else return false;
+  f->inicioToque = p;
+  f->movido = false;
+  return true;
+ }
+
+ // ================= Jugar solo (prueba del editor) =================
  void soltarSalto() {
   if (!m_fields->apretando) return;
   m_editorLayer->handleButton(false, 1, true);
@@ -2820,20 +3216,44 @@ class $modify(MiEditor, EditorUI) {
    return soltarSalto();
   }
   CCPoint p = jugador->getPosition();
-  float v = f->antesX > 0.f && dt > 0.f ? (p.x - f->antesX) / dt : 311.f;
+  float v = f->antesX > 0.f && dt > 0.f ? std::abs(p.x - f->antesX) / dt : 311.f;
   f->antesX = p.x;
-  float aviso_ = std::clamp(v, 200.f, 800.f) * 0.14f;
+  float dir = jugador->m_isUpsideDown ? -1.f : 1.f;
+  float mira = std::clamp(v, 200.f, 800.f) * 0.14f;
+  bool volando = jugador->m_isShip || jugador->m_isDart || jugador->m_isBird;
   bool saltar = false;
+  std::vector<std::pair<float, float>> tapado;
   for (auto obj : CCArrayExt<GameObject*>(m_editorLayer->m_objects)) {
-   if (std::abs(obj->getPositionX() - p.x) > 200.f) continue;
+   if (std::abs(obj->getPositionX() - p.x) > 300.f) continue;
    bool pincho = obj->m_objectType == GameObjectType::Hazard || obj->m_objectType == GameObjectType::AnimatedHazard;
    bool bloque = obj->m_objectType == GameObjectType::Solid;
    if (!pincho && !bloque) continue;
    auto r = obj->getObjectRect();
    float falta = r.getMinX() - (p.x + 15.f);
-   if (falta < -5.f || falta > (pincho ? aviso_ : aviso_ * 1.15f)) continue;
-   // Los bloques solo cuentan si sobresalen del piso donde va el cubo
-   if (r.getMaxY() > p.y - (pincho ? 16.f : 8.f) && r.getMinY() < p.y + 14.f) { saltar = true; break; }
+   if (volando) {
+    if (r.getMaxX() >= p.x - 15.f && falta < mira * 2.f) tapado.push_back({r.getMinY() - 16.f, r.getMaxY() + 16.f});
+    continue;
+   }
+   if (falta < -5.f || falta > (pincho ? mira : mira * 1.15f)) continue;
+   // Altura medida "hacia arriba" del jugador, tambien con gravedad invertida
+   float alto = dir > 0 ? r.getMaxY() - p.y : p.y - r.getMinY();
+   float bajo = dir > 0 ? r.getMinY() - p.y : p.y - r.getMaxY();
+   if (alto > (pincho ? -16.f : -8.f) && bajo < 14.f) saltar = true;
+  }
+  if (volando) {
+   // Busca el hueco libre mas cercano y apunta a su centro
+   std::sort(tapado.begin(), tapado.end());
+   float desde = p.y - 200.f, meta = p.y, mejor = 1e9f;
+   auto probar = [&](float a, float b) {
+    if (b - a < 4.f) return;
+    float c = b - a > 90.f ? std::clamp(p.y, a + 45.f, b - 45.f) : (a + b) / 2;
+    if (std::abs(c - p.y) < mejor) { mejor = std::abs(c - p.y); meta = c; }
+   };
+   for (auto& t : tapado) { probar(desde, t.first); desde = std::max(desde, t.second); }
+   probar(desde, p.y + 200.f);
+   meta = std::max(meta, 105.f);
+   saltar = (meta - p.y) * dir > 0.f;
+   if (jugador->m_isBird && f->apretando) saltar = false; // el UFO necesita toques sueltos
   }
   if (saltar && !f->apretando) {
    m_editorLayer->handleButton(true, 1, true);
@@ -2855,38 +3275,101 @@ class $modify(MiEditor, EditorUI) {
   return res;
  }
 
- // Guarda la seleccion (sirve para block design) o, si no hay, todo el dibujo
+ // Color que se ve en una parte (base o detalle) de un objeto
+ ccColor3B colorParte(GameObject* obj, GJSpriteColor* parte) {
+  if (parte == obj->m_baseColor) return colorDe(obj);
+  int id = parte->m_colorID != 0 ? parte->m_colorID : parte->m_defaultColorID;
+  ccColor3B base = {255, 255, 255};
+  if (m_fields->canalesTrig.count(id) || opacidadTrazo(id) < 0.f)
+   if (auto c = m_editorLayer->m_effectManager->getColorAction(id)) base = c->m_color;
+  if (!parte->m_usesHSV) return base;
+  auto v = rgbAHSV(base);
+  auto a = parte->m_hsv;
+  float s = a.absoluteSaturation ? v.s + a.s : v.s * a.s;
+  float br = a.absoluteBrightness ? v.v + a.v : v.v * a.v;
+  return hsvARGB(v.h + a.h, std::clamp(s, 0.f, 1.f), std::clamp(br, 0.f, 1.f));
+ }
+
+ // El color queda dentro del objeto (blanco + HSV), asi no depende de ningun canal
+ void fijarColor(GameObject* obj, GJSpriteColor* parte, Campos& c, const char* kCanal, const char* kUsa, const char* kHsv) {
+  if (!parte) return;
+  int id = parte->m_colorID;
+  bool propio = opacidadTrazo(id) >= 0.f || (id > 0 && id < 1000);
+  if (!propio) return;
+  float op = opacidadTrazo(id);
+  bool glow = id > 940 && id <= 960;
+  if (op < 0.f || m_fields->canalesTrig.count(id)) {
+   if (auto a = m_editorLayer->m_effectManager->getColorAction(id)) { op = a->m_toOpacity; glow = a->m_blending; }
+   else op = 1.f;
+  }
+  auto hsv = rgbAHSV(colorParte(obj, parte));
+  while (hsv.h > 180.f) hsv.h -= 360.f;
+  while (hsv.h < -180.f) hsv.h += 360.f;
+  int nivel = std::clamp(static_cast<int>(std::round(op * 20)), 1, 20);
+  int canal = glow ? 940 + nivel : (nivel == 20 ? 1011 : 900 + nivel);
+  ponerCampo(c, kCanal, fmt::format("{}", canal));
+  ponerCampo(c, kUsa, "1");
+  ponerCampo(c, kHsv, fmt::format("{:.2f}a{:.3f}a{:.3f}a1a0", hsv.h, hsv.s, hsv.v));
+ }
+
+ // Guarda la seleccion o, si no hay, todo el dibujo (con sus degradados)
  void guardarDibujo() {
   std::vector<GameObject*> lista;
   if (auto sel = this->getSelectedObjects()) {
    for (auto obj : CCArrayExt<GameObject*>(sel)) lista.push_back(obj);
   }
-  if (lista.empty()) lista = dibujo();
+  bool todo = lista.empty();
+  if (todo) lista = dibujo();
+
+  // Suma los triggers de degradado y sus puntos
+  std::map<int, std::vector<GameObject*>> porGrupo;
+  std::vector<std::pair<GameObject*, Campos>> degradados;
+  for (auto obj : CCArrayExt<GameObject*>(m_editorLayer->m_objects)) {
+   auto c = leerCampos(std::string(obj->getSaveString(m_editorLayer)));
+   for (int g : gruposDe(c)) porGrupo[g].push_back(obj);
+   if (obj->m_objectID == 2903) degradados.push_back({obj, c});
+  }
+  std::unordered_set<GameObject*> puestos(lista.begin(), lista.end());
+  auto sumar = [&](GameObject* o) { if (puestos.insert(o).second) lista.push_back(o); };
+  for (auto& d : degradados) {
+   bool usar = todo || puestos.count(d.first) > 0;
+   for (auto k : {"203", "204", "205", "206"})
+    for (auto o : porGrupo[entero(campo(d.second, k))]) if (puestos.count(o)) usar = true;
+   if (!usar) continue;
+   sumar(d.first);
+   for (auto k : {"203", "204", "205", "206"})
+    for (auto o : porGrupo[entero(campo(d.second, k))]) sumar(o);
+  }
   if (lista.empty()) return aviso("No hay nada para guardar");
   if (lista.size() > 4000) return aviso("Demasiados objetos (max 4000)");
+
   CCPoint centro = {0, 0};
-  for (auto obj : lista) centro = centro + obj->getPosition();
-  centro = centro * (1.f / lista.size());
-  std::string datos;
-  for (auto obj : lista) {
-   std::string s = obj->getSaveString(m_editorLayer);
-   datos += moverTexto(s, -centro.x, -centro.y) + ";";
-  }
-  Mod::get()->setSavedValue<std::string>(fmt::format("dib{}", m_fields->ranura), datos);
-  std::string colores;
+  int cuenta = 0;
+  for (auto obj : lista) if (obj->m_objectID != 2903) { centro = centro + obj->getPosition(); cuenta++; }
+  centro = centro * (1.f / std::max(1, cuenta));
+
+  std::string datos, colores;
   std::unordered_set<int> canales;
   for (auto obj : lista) {
-   for (auto parte : {obj->m_baseColor, obj->m_detailColor}) {
-    if (!parte || parte->m_colorID <= 0 || parte->m_colorID >= 1000 || !canales.insert(parte->m_colorID).second) continue;
-    auto c = m_editorLayer->m_effectManager->getColorAction(parte->m_colorID);
-    if (!c) continue;
-    float op = opacidadTrazo(parte->m_colorID);
-    colores += fmt::format("{} {} {} {} {} {} ", int(parte->m_colorID), int(c->m_color.r), int(c->m_color.g), int(c->m_color.b),
-     op < 0.f ? c->m_toOpacity : op, c->m_blending ? 1 : 0);
+   auto c = leerCampos(std::string(obj->getSaveString(m_editorLayer)));
+   if (obj->m_objectID == 2903) {
+    for (auto k : {"21", "22"}) {
+     int id = entero(campo(c, k));
+     if (id <= 0 || id >= 1000 || !canales.insert(id).second) continue;
+     auto a = m_editorLayer->m_effectManager->getColorAction(id);
+     if (!a) continue;
+     colores += fmt::format("{} {} {} {} {} {} ", id, int(a->m_color.r), int(a->m_color.g), int(a->m_color.b),
+      a->m_toOpacity, a->m_blending ? 1 : 0);
+    }
+   } else if (obj->m_objectID != 899) {
+    fijarColor(obj, obj->m_baseColor, c, "21", "41", "43");
+    fijarColor(obj, obj->m_detailColor, c, "22", "42", "44");
    }
+   datos += moverTexto(escribirCampos(c), -centro.x, -centro.y) + ";";
   }
+  Mod::get()->setSavedValue<std::string>(fmt::format("dib{}", m_fields->ranura), datos);
   Mod::get()->setSavedValue<std::string>(fmt::format("dibc{}", m_fields->ranura), colores);
-  aviso(fmt::format("Guardados {} objetos", lista.size()));
+  aviso(fmt::format("Guardados {} objetos en la ranura {}", lista.size(), m_fields->ranura + 1));
  }
 
  // Pone lo guardado en el centro de la pantalla
@@ -2896,50 +3379,78 @@ class $modify(MiEditor, EditorUI) {
   if (datos.empty()) return aviso("Ranura vacia");
   auto win = CCDirector::get()->getWinSize();
   CCPoint c = enElNivel(CCPoint{win.width / 2, win.height / 2});
-  std::stringstream ss(datos);
-  std::string objeto, todo;
-  // Cada color guardado va a un canal: el mismo si coincide, o uno libre
-  std::map<int, int> cambio;
+
+  // Cada color de degradado va a un canal nuevo para no pisar otros
+  std::map<int, int> canal;
   std::stringstream sc(Mod::get()->getSavedValue<std::string>(fmt::format("dibc{}", f->ranura), ""));
   int id, r, g, bl, glow;
   float op;
-  int libre = Mod::get()->getSavedValue<int>(clave("canal"), 600);
   while (sc >> id >> r >> g >> bl >> op >> glow) {
    ccColor3B col = {static_cast<GLubyte>(r), static_cast<GLubyte>(g), static_cast<GLubyte>(bl)};
    if (id > 900 && id <= 960) { prepararCanal(id, col, op, glow); continue; }
-   int destino = id;
-   auto actual = m_editorLayer->m_effectManager->getColorAction(id);
-   if (!actual || actual->m_color.r != col.r || actual->m_color.g != col.g || actual->m_color.b != col.b) {
-    if (libre <= 890) destino = libre++;
-   }
+   int destino = canalNuevo(col);
    prepararCanal(destino, col, op, glow);
-   cambio[id] = destino;
+   canal[id] = destino;
   }
-  Mod::get()->setSavedValue<int>(clave("canal"), libre);
-  while (std::getline(ss, objeto, ';')) {
-   std::stringstream so(moverTexto(objeto, c.x, c.y));
-   std::string k, v, res;
-   while (std::getline(so, k, ',') && std::getline(so, v, ',')) {
-    if (k == "21" || k == "22") {
-     auto it = cambio.find(static_cast<int>(std::strtol(v.c_str(), nullptr, 10)));
-     if (it != cambio.end()) v = fmt::format("{}", it->second);
-    }
-    if (!res.empty()) res += ",";
-    res += k + "," + v;
+
+  std::vector<Campos> objetos;
+  std::stringstream ss(datos);
+  std::string objeto;
+  while (std::getline(ss, objeto, ';')) objetos.push_back(leerCampos(objeto));
+
+  // Grupos nuevos para las esquinas: si no, la copia se estira hasta el original
+  std::map<int, int> grupo;
+  std::unordered_set<int> usados;
+  for (auto& o : objetos) {
+   if (campo(o, "1") != "2903") continue;
+   for (auto k : {"203", "204", "205", "206"}) {
+    int v = entero(campo(o, k));
+    if (!v || grupo.count(v)) continue;
+    int n = m_editorLayer->getNextFreeGroupID(usados);
+    usados.insert(n);
+    grupo[v] = n;
    }
-   todo += res + ";";
   }
+
+  int numero = Mod::get()->getSavedValue<int>(clave("grad"), 1);
+  std::string todo;
+  for (auto& o : objetos) {
+   bool grad = campo(o, "1") == "2903";
+   if (!campo(o, "57").empty()) {
+    std::string nuevos;
+    for (int v : gruposDe(o)) {
+     if (!nuevos.empty()) nuevos += ".";
+     nuevos += fmt::format("{}", grupo.count(v) ? grupo[v] : v);
+    }
+    ponerCampo(o, "57", nuevos);
+   }
+   if (grad) {
+    for (auto k : {"203", "204", "205", "206"}) {
+     int v = entero(campo(o, k));
+     if (grupo.count(v)) ponerCampo(o, k, fmt::format("{}", grupo[v]));
+    }
+    for (auto k : {"21", "22"}) {
+     int v = entero(campo(o, k));
+     if (canal.count(v)) ponerCampo(o, k, fmt::format("{}", canal[v]));
+    }
+    // El trigger va al comienzo del nivel para que se active enseguida
+    ponerCampo(o, "2", fmt::format("{}", 3 + numero % 25));
+    ponerCampo(o, "3", fmt::format("{}", 315 + (numero / 40) * 30));
+    ponerCampo(o, "209", fmt::format("{}", numero++));
+    std::pair<int, int> par = {entero(campo(o, "21")), entero(campo(o, "22"))};
+    if (std::find(f->grads.begin(), f->grads.end(), par) == f->grads.end()) f->grads.push_back(par);
+    todo += escribirCampos(o) + ";";
+   } else todo += moverTexto(escribirCampos(o), c.x, c.y) + ";";
+  }
+  Mod::get()->setSavedValue<int>(clave("grad"), numero);
   auto nuevos = m_editorLayer->createObjectsFromString(todo, true, true);
   if (!nuevos) return;
   auto& paso = nuevoPaso();
   for (auto obj : CCArrayExt<GameObject*>(nuevos)) {
    paso.creados.push_back(obj);
-   if (!obj->m_baseColor) continue;
-   int id = obj->m_baseColor->m_colorID;
-   if (!cambio.empty()) continue;
-   if (id > 900 && id <= 920) prepararCanal(id, {255, 255, 255}, (id - 900) / 20.f, false);
-   if (id > 940 && id <= 960) prepararCanal(id, {255, 255, 255}, (id - 940) / 20.f, true);
+   reponerCanal(obj);
   }
+  m_editorLayer->updateGradientLayers();
  }
 
  // ================= Triggers de color =================
@@ -3130,7 +3641,7 @@ class $modify(MiEditor, EditorUI) {
    f->trazo = figura(f->inicio, toque->getLocation());
   } else {
    CCPoint previo = f->trazo.back();
-   float seguir = 1.f - 0.8f * f->predic / 100.f;
+   float seguir = f->toque ? 1.f : 1.f - 0.8f * f->predic / 100.f;
    CCPoint nuevo = previo + (enElNivel(toque->getLocation()) - previo) * seguir;
    if (ccpDistance(previo, nuevo) < 0.5f) return;
    f->trazo.push_back(nuevo);
@@ -3213,6 +3724,19 @@ class $modify(MiNivel, LevelEditorLayer) {
  void updateVisibility(float dt) {
   LevelEditorLayer::updateVisibility(dt);
   if (m_editorUI) static_cast<MiEditor*>(m_editorUI)->aplicarVista();
+ }
+ // Inmortal al probar en el editor
+ void playerTookDamage(PlayerObject* jugador) {
+  if (m_editorUI && static_cast<MiEditor*>(m_editorUI)->esInmortal()) return;
+  LevelEditorLayer::playerTookDamage(jugador);
+ }
+};
+
+// Toque instantaneo tambien al jugar niveles
+class $modify(MiJuego, PlayLayer) {
+ void setupHasCompleted() {
+  PlayLayer::setupHasCompleted();
+  if (Mod::get()->getSavedValue<bool>("toque", false)) m_clickBetweenSteps = true;
  }
 };
 // FIN DEL ARCHIVO
