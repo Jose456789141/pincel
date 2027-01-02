@@ -236,6 +236,7 @@ class $modify(MiEditor, EditorUI) {
             default: return false;
         }
     }
+
     // Panel negro, botones con el color del tema; los activados van rellenos
     void actualizar() {
         auto f = m_fields.self();
@@ -510,6 +511,7 @@ class $modify(MiEditor, EditorUI) {
         if (m_fields->play) m_fields->tiempo += dt;
         aplicarVista();
     }
+
     // ================= Capas, opacidad y animacion =================
     std::string clave(std::string const& que) {
         std::string nombre = m_editorLayer->m_level->m_levelName;
@@ -847,8 +849,8 @@ class $modify(MiEditor, EditorUI) {
         CCPoint b = a;
         for (CCPoint e : {CCPoint{win.width, 0}, CCPoint{0, win.height}, CCPoint{win.width, win.height}}) {
             CCPoint p = enElNivel(e);
-            a = {std::min(a.x, p.x), std::min(a.y, p.y)};
-            b = {std::max(b.x, p.x), std::max(b.y, p.y)};
+            a = CCPoint(std::min(a.x, p.x), std::min(a.y, p.y));
+            b = CCPoint(std::max(b.x, p.x), std::max(b.y, p.y));
         }
         float celda = std::clamp(30.f * f->tam, 5.f, 30.f);
         int cols = static_cast<int>((b.x - a.x) / celda) + 1;
