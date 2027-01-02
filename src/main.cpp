@@ -2130,4 +2130,306 @@ class $modify(MiEditor, EditorUI) {
         }
         if (lista.empty()) lista = dibujo();
         if (lista.empty()) return aviso("No hay nada para guardar");
-        if (list
+        if (lista.size() > 4000) return aviso("Demasiados objetos (max 4000)");
+        CCPoint centro = {0, 0};
+        for (auto obj : lista) centro = centro + obj->getPosition();
+        centro = centro * (1.f / lista.size());
+        std::string datos;
+        for (auto obj : lista) {
+            std::string s = obj->getSaveString(m_editorLayer);
+            datos += moverTexto(s, -centro.x, -centro.y) + ";";
+        }
+        Mod::get()->setSavedValue<std::string>(fmt::format("dib{}", m_fields->ranura), datos);
+        aviso(fmt::format("Guardados {} objetos", lista.size()));
+    }
+
+    // Pone lo guardado en el centro de la pantalla
+    void insertarDibujo() {
+        auto f = m_fields.self();
+        auto datos = Mod::get()->getSavedValue<std::string>(fmt::format("dib{}", f->ranura), "");
+        if (datos.empty()) return aviso("Ranura vacia");
+        auto win = CCDirector::get()->getWinSize();
+        CCPoint c = enElNivel(CCPoint{win.width / 2, win.height / 2});
+        std::stringstream ss(datos);
+        std::string objeto, todo;
+        while (std::getline(ss, objeto, ';')) todo += moverTexto(objeto, c.x, c.y) + ";";
+        auto nuevos = m_editorLayer->createObjectsFromString(todo, true, true);
+        if (!nuevos) return;
+        auto& paso = nuevoPaso();
+        for (auto obj : CCArrayExt<GameObject*>(nuevos)) {
+            paso.creados.push_back(obj);
+            if (!obj->m_baseColor) continue;
+            int id = obj->m_baseColor->m_colorID;
+            if (id > 900 && id <= 920) prepararCanal(id, {255, 255, 255}, (id - 900) / 20.f, false);
+            if (id > 940 && id <= 960) prepararCanal(id, {255, 255, 255}, (id - 940) / 20.f, true);
+        }
+    }
+
+    // ================= Triggers de color =================
+    void ponerTrigger(CCPoint pos, int canal, ccColor3B c, float op = 1.f, bool glow = false) {
+        auto texto = fmt::format("1,899,2,{},3,{},7,{},8,{},9,{},10,0,17,{},23,{},35,{:.2f};",
+            pos.x, pos.y - 90.f, int(c.r), int(c.g), int(c.b), glow ? 1 : 0, canal, op);
+        m_editorLayer->createObjectsFromString(texto, true, true);
+    }
+
+    void triggerActual() {
+        auto win = CCDirector::get()->getWinSize();
+        int canal = 500 + m_fields->ranura;
+        prepararCanal(canal, m_fields->color, 1.f, false);
+        ponerTrigger(enElNivel(CCPoint{win.width / 2, win.height / 2}), canal, m_fields->color);
+        aviso(fmt::format("Trigger del canal {}", canal));
+    }
+
+    // Pasa cada color del dibujo (o de la seleccion) a un canal con su trigger al inicio
+    void crearTriggers() {
+        std::vector<GameObject*> lista;
+        if (auto sel = this->getSelectedObjects()) {
+            for (auto obj : CCArrayExt<GameObject*>(sel)) lista.push_back(obj);
+        }
+        if (lista.empty()) lista = dibujo();
+        if (lista.empty()) return aviso("No hay nada");
+        if (lista.size() > 2000) return aviso("Demasiados objetos (max 2000)");
+        this->deselectAll();
+        struct Tono { ccColor3B c; float op; bool glow; };
+        std::vector<Tono> colores;
+        std::vector<std::pair<GameObject*, int>> cambios;
+        auto redondear = [](GLubyte x) { return static_cast<GLubyte>(std::min(255, (x + 8) / 16 * 16)); };
+        for (auto obj : lista) {
+            if (!obj->m_baseColor) continue;
+            int id = obj->m_baseColor->m_colorID;
+            float op = opacidadTrazo(id);
+            if (op < 0.f) op = 1.f;
+            bool glow = id > 940 && id <= 960;
+            ccColor3B c = colorDe(obj);
+            c = {redondear(c.r), redondear(c.g), redondear(c.b)};
+            size_t i = 0;
+            while (i < colores.size() && !(colores[i].c.r == c.r && colores[i].c.g == c.g && colores[i].c.b == c.b
+                && colores[i].op == op && colores[i].glow == glow)) i++;
+            if (i == colores.size()) {
+                if (colores.size() >= 60) i = 59;
+                else colores.push_back({c, op, glow});
+            }
+            cambios.push_back({obj, static_cast<int>(i)});
+        }
+        // Canales libres a partir del 600
+        int primero = Mod::get()->getSavedValue<int>(clave("canal"), 600);
+        if (primero + colores.size() > 890) primero = 600;
+        Mod::get()->setSavedValue<int>(clave("canal"), primero + static_cast<int>(colores.size()));
+        for (size_t i = 0; i < colores.size(); i++) {
+            auto& t = colores[i];
+            prepararCanal(primero + static_cast<int>(i), t.c, t.op, t.glow);
+            ponerTrigger(CCPoint{15.f, 105.f + i * 30.f}, primero + static_cast<int>(i), t.c, t.op, t.glow);
+        }
+        for (auto& par : cambios) {
+            for (auto parte : {par.first->m_baseColor, par.first->m_detailColor}) {
+                if (!parte) continue;
+                parte->m_colorID = primero + par.second;
+                parte->m_usesHSV = false;
+                parte->m_hsv.h = 0.f;
+            }
+            reconstruir(par.first);
+        }
+        aviso(fmt::format("{} colores con trigger", colores.size()));
+    }
+
+    // ================= Reparto de objetos en el trazo =================
+    float perfil(float t) {
+        auto f = m_fields.self();
+        if (!f->acento) return f->tam;
+        if (t < 0.5f) return f->ini + (f->med - f->ini) * t * 2;
+        return f->med + (f->fin - f->med) * (t - 0.5f) * 2;
+    }
+
+    CCPoint enTrazo(std::vector<CCPoint> const& t, float d) {
+        for (size_t i = 1; i < t.size(); i++) {
+            float l = ccpDistance(t[i - 1], t[i]);
+            if (d <= l && l > 0) return t[i - 1] + (t[i] - t[i - 1]) * (d / l);
+            d -= l;
+        }
+        return t.back();
+    }
+
+    std::vector<Muestra> muestras(std::vector<CCPoint> const& t) {
+        auto f = m_fields.self();
+        std::vector<Muestra> res;
+        float total = medir(t);
+        int fijos = static_cast<int>(f->objetos);
+        size_t tope = static_cast<size_t>(f->maxObj) / (f->tipo > 0 ? 3 : 1);
+        float d = 0.f;
+        while (res.size() < tope) {
+            float k = total > 0 ? d / total : 0.f;
+            if (fijos > 0) {
+                k = fijos > 1 ? res.size() / float(fijos - 1) : 0.f;
+                d = total * k;
+            }
+            float e = perfil(std::min(k, 1.f));
+            CCPoint p = enTrazo(t, d);
+            if (f->disp > 0) p = p + CCPoint{azar(), azar()} * (f->disp * 0.4f);
+            res.push_back({p, e});
+            if (fijos > 0) {
+                if (static_cast<int>(res.size()) >= fijos) break;
+                continue;
+            }
+            float paso = std::max(1.5f, 15.f * e) * f->separ;
+            paso *= 1.f + azar() * 0.8f * f->sepAzar / 100.f;
+            d += std::max(1.f, paso);
+            if (d > total) break;
+        }
+        return res;
+    }
+
+    // ================= Dedos =================
+    void reiniciar() {
+        auto f = m_fields.self();
+        f->trazo.clear();
+        if (f->vista) f->vista->clear();
+        f->dedo1 = f->dedo2 = nullptr;
+        f->gesto = false;
+    }
+
+    CCPoint enElNivel(CCPoint pantalla) {
+        return m_editorLayer->m_objectLayer->convertToNodeSpace(pantalla);
+    }
+
+    bool ccTouchBegan(CCTouch* toque, CCEvent* evento) {
+        auto f = m_fields.self();
+        CCPoint p = toque->getLocation();
+        if (f->copiando) {
+            f->dedoCopia = toque;
+            copiarColor(enElNivel(p));
+            return true;
+        }
+        if (!f->dedoUI && !f->dedo1 && tocarUI(p)) {
+            f->dedoUI = toque;
+            moverUI(p);
+            return true;
+        }
+        if (!activo()) return EditorUI::ccTouchBegan(toque, evento);
+
+        if (!f->dedo1 && !f->gesto) {
+            f->dedo1 = toque;
+            f->inicio = p;
+            if (f->borrar) {
+                f->historial.emplace_back();
+                borrarEn(enElNivel(p));
+                return true;
+            }
+            if (!f->vista) {
+                f->vista = CCDrawNode::create();
+                m_editorLayer->m_objectLayer->addChild(f->vista, 10000);
+            }
+            f->trazo = {enElNivel(p)};
+            return true;
+        }
+        if (f->dedo1 && !f->dedo2) {
+            f->dedo2 = toque;
+            f->gesto = true;
+            f->trazo.clear();
+            if (f->vista) f->vista->clear();
+            return true;
+        }
+        return false;
+    }
+
+    void ccTouchMoved(CCTouch* toque, CCEvent* evento) {
+        auto f = m_fields.self();
+        if (toque == f->dedoCopia) return;
+        if (toque == f->dedoUI) return moverUI(toque->getLocation());
+        if (!activo()) return EditorUI::ccTouchMoved(toque, evento);
+        if (f->gesto) {
+            if (f->dedo1 && f->dedo2) moverVista(toque);
+            return;
+        }
+        if (toque != f->dedo1) return;
+        if (f->borrar) return borrarEn(enElNivel(toque->getLocation()));
+        if ((!f->dibujar && !f->difuminar) || f->trazo.empty()) return;
+
+        if (f->dibujar && f->forma > 0) {
+            f->trazo = figura(f->inicio, toque->getLocation());
+        } else {
+            CCPoint previo = f->trazo.back();
+            float seguir = 1.f - 0.8f * f->predic / 100.f;
+            CCPoint nuevo = previo + (enElNivel(toque->getLocation()) - previo) * seguir;
+            if (ccpDistance(previo, nuevo) < 0.5f) return;
+            f->trazo.push_back(nuevo);
+        }
+        redibujarVista();
+    }
+
+    // Dos dedos: mover, zoom y rotar
+    void moverVista(CCTouch* toque) {
+        auto d1 = m_fields->dedo1;
+        auto d2 = m_fields->dedo2;
+        if (toque != d1 && toque != d2) return;
+        auto otro = toque == d1 ? d2 : d1;
+        CCPoint antes = toque->getPreviousLocation();
+        CCPoint ahora = toque->getLocation();
+        CCPoint fijo = otro->getLocation();
+        float distAntes = ccpDistance(antes, fijo);
+        float distAhora = ccpDistance(ahora, fijo);
+        auto capa = m_editorLayer->m_objectLayer;
+        CCPoint centro = capa->convertToNodeSpace((antes + fijo) * 0.5f);
+        float giro = capa->getRotation();
+        if (distAntes > 10.f) {
+            this->updateZoom(std::clamp(capa->getScale() * std::pow(distAhora / distAntes, m_fields->sens), 0.1f, 4.f));
+            if (m_fields->girarLienzo) {
+                float delta = std::atan2(ahora.y - fijo.y, ahora.x - fijo.x)
+                    - std::atan2(antes.y - fijo.y, antes.x - fijo.x);
+                while (delta > 3.14159f) delta -= 6.28318f;
+                while (delta < -3.14159f) delta += 6.28318f;
+                giro -= delta * 57.29578f * m_fields->sens;
+            }
+        }
+        capa->setRotation(giro);
+        capa->setPosition(capa->getPosition() + (ahora + fijo) * 0.5f - capa->convertToWorldSpace(centro));
+        dibujarBarras();
+    }
+
+    void soltar(CCTouch* toque) {
+        auto f = m_fields.self();
+        if (toque == f->dedo1) f->dedo1 = nullptr;
+        else if (toque == f->dedo2) f->dedo2 = nullptr;
+        if (!f->dedo1 && !f->dedo2) {
+            if (!f->historial.empty() && f->historial.back().creados.empty() && f->historial.back().quitados.empty()) {
+                f->historial.pop_back();
+            }
+            reiniciar();
+        }
+    }
+
+    void ccTouchEnded(CCTouch* toque, CCEvent* evento) {
+        auto f = m_fields.self();
+        if (toque == f->dedoCopia) { f->dedoCopia = nullptr; return; }
+        if (toque == f->dedoUI) return soltarUI();
+        if (!activo()) return EditorUI::ccTouchEnded(toque, evento);
+        if (!f->gesto && toque == f->dedo1) {
+            if (f->dibujar) {
+                f->fin2 = toque->getLocation();
+                if (f->forma > 0) f->trazo = figura(f->inicio, toque->getLocation());
+                else f->trazo.push_back(enElNivel(toque->getLocation()));
+                terminarTrazo();
+            } else if (f->difuminar) {
+                f->trazo.push_back(enElNivel(toque->getLocation()));
+                difuminarTrazo();
+            } else if (f->balde) {
+                rellenar(enElNivel(toque->getLocation()));
+            }
+        }
+        soltar(toque);
+    }
+
+    void ccTouchCancelled(CCTouch* toque, CCEvent* evento) {
+        auto f = m_fields.self();
+        if (toque == f->dedoCopia) { f->dedoCopia = nullptr; return; }
+        if (toque == f->dedoUI) return soltarUI();
+        if (!activo()) return EditorUI::ccTouchCancelled(toque, evento);
+        soltar(toque);
+    }
+};
+
+class $modify(MiNivel, LevelEditorLayer) {
+    void updateVisibility(float dt) {
+        LevelEditorLayer::updateVisibility(dt);
+        if (m_editorUI) static_cast<MiEditor*>(m_editorUI)->aplicarVista();
+    }
+};
